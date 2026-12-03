@@ -120,6 +120,36 @@ function validHttpUrl(value) {
   }
 }
 
+export function isPlanningCenterUrl(value) {
+  const url = validHttpUrl(value);
+  if (!url) return false;
+  const host = new URL(url).hostname.toLowerCase();
+  return host === 'planningcenteronline.com' || host.endsWith('.planningcenteronline.com')
+    || host === 'planningcenter.com' || host.endsWith('.planningcenter.com');
+}
+
+export function calendarRehearsalEventHubUrl(rehearsal = {}) {
+  const candidate = validHttpUrl(rehearsal.rehearsalLink || rehearsal.rehearsal_link);
+  if (candidate && !isPlanningCenterUrl(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.hostname.toLowerCase() === 'music.downbeat.agency'
+        && /^\/events\/[0-9a-f-]{32,36}$/iu.test(parsed.pathname)
+        && parsed.searchParams.get('section') === 'rehearsals'
+        && parsed.searchParams.has('rehearsalId')) return parsed.toString();
+    } catch { /* Build from occurrence identifiers below. */ }
+  }
+  const eventId = clean(rehearsal.eventId || rehearsal.event_id)
+    || eventSelectorFromOccurrenceKey(rehearsal.parent_occurrence_key || rehearsal.parentOccurrenceKey)
+    || eventSelectorFromOccurrenceKey(rehearsal.occurrence_key || rehearsal.occurrenceKey);
+  const rehearsalId = clean(rehearsal.rehearsalId || rehearsal.rehearsal_id)
+    || clean(rehearsal.occurrence_key || rehearsal.occurrenceKey).match(/^rehearsal:([0-9a-f-]{32,36})$/iu)?.[1]
+    || '';
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+  if (!uuid.test(eventId) || !uuid.test(rehearsalId)) return '';
+  return `${DEFAULT_EVENT_HUB_BASE_URL}/events/${eventId.toLowerCase()}?section=rehearsals&rehearsalId=${rehearsalId.toLowerCase()}`;
+}
+
 export function calendarAppUrl(event = {}, options = {}) {
   const selector = eventSelectorFromAppUrl(event.appUrl || event.app_url)
     || eventSelectorFromNotionUrl(event.notion_url || event.notionUrl);
@@ -187,12 +217,12 @@ export function calendarDescriptionWithoutTimelineLink(value = '') {
 export function calendarDescriptionWithoutPcoLink(value = '') {
   const original = String(value ?? '');
   const normalized = normalizedCalendarCopy(original);
-  if (!/(^|\n)[\t ]*PCO(?:[\t ]+(?:Link|Plan))?:[\t ]*https?:\/\/[^\s\r\n]+[\t ]*(?=\r?\n|$)/iu.test(normalized)) {
+  if (!/(?:^|\n)[\t ]*(?:PCO(?:[\t ]+(?:Link|Plan))?:[\t ]*https?:\/\/[^\s\r\n]+|[^\n]*https?:\/\/[^\s/]*planningcenter(?:online)?\.com[^\s]*)[\t ]*(?=\r?\n|$)/iu.test(normalized)) {
     return original;
   }
   return normalized
     .replace(
-      /(^|\n)[\t ]*PCO(?:[\t ]+(?:Link|Plan))?:[\t ]*https?:\/\/[^\s\r\n]+[\t ]*(?=\r?\n|$)/giu,
+      /(^|\n)[\t ]*(?:PCO(?:[\t ]+(?:Link|Plan))?:[\t ]*https?:\/\/[^\s\r\n]+|[^\n]*https?:\/\/[^\s/]*planningcenter(?:online)?\.com[^\s]*)[\t ]*(?=\r?\n|$)/giu,
       '$1'
     )
     .replace(/\n{3,}/gu, '\n\n')
@@ -479,11 +509,8 @@ export function calendarContractUpdatedLabel(event = {}, legacyFallback = '') {
 }
 
 function calendarRehearsalWithLinks(event = {}, options = {}) {
-  const includePco = options.includePco !== false;
   const useAppUrl = options.useAppUrl === true;
-  const sourceDescription = includePco
-    ? event.description
-    : calendarDescriptionWithoutPcoLink(event.description);
+  const sourceDescription = calendarDescriptionWithoutPcoLink(event.description);
   const normalizedDescription = normalizedCalendarCopy(sourceDescription);
   let embeddedRehearsalUrl = '';
   let embeddedAppUrl = '';
@@ -503,11 +530,12 @@ function calendarRehearsalWithLinks(event = {}, options = {}) {
     if (/^LINKS:?$/iu.test(line)) return;
     bodyLines.push(rawLine);
   });
-  const rehearsalUrl = validHttpUrl(
-    event.rehearsalLink || event.rehearsal_link || embeddedRehearsalUrl
-  );
+  const rehearsalUrl = calendarRehearsalEventHubUrl({
+    ...event,
+    rehearsalLink: event.rehearsalLink || event.rehearsal_link || embeddedRehearsalUrl,
+  });
   const currentUrl = validHttpUrl(event.url);
-  const retainedAppUrl = currentUrl && new URL(currentUrl).hostname.toLowerCase() === 'app.downbeat.agency'
+  const retainedAppUrl = currentUrl && !isPlanningCenterUrl(currentUrl) && new URL(currentUrl).hostname.toLowerCase() === 'app.downbeat.agency'
     ? currentUrl : '';
   const appUrl = calendarRehearsalAppUrl(event) || validHttpUrl(embeddedAppUrl) || retainedAppUrl;
   const linkLines = [
@@ -520,7 +548,9 @@ function calendarRehearsalWithLinks(event = {}, options = {}) {
       normalizedCalendarCopy(bodyLines.join('\n')),
       linkLines.length ? `LINKS\n\n${linkLines.join('\n\n')}` : '',
     ].filter(Boolean).join('\n\n'),
-    ...(useAppUrl ? { url: appUrl || '' } : {}),
+    url: useAppUrl
+      ? ((appUrl && !isPlanningCenterUrl(appUrl) ? appUrl : '') || rehearsalUrl || '')
+      : (rehearsalUrl || ''),
   };
   delete decorated.appUrl;
   delete decorated.app_url;
@@ -528,6 +558,10 @@ function calendarRehearsalWithLinks(event = {}, options = {}) {
   delete decorated.app_link;
   delete decorated.rehearsalLink;
   delete decorated.rehearsal_link;
+  delete decorated.eventId;
+  delete decorated.event_id;
+  delete decorated.parent_occurrence_key;
+  delete decorated.parentOccurrenceKey;
   return decorated;
 }
 
@@ -535,7 +569,6 @@ function calendarMainEventWithLinks(event = {}, options = {}) {
   if (clean(event.type, 100) !== 'main_event') {
     return event;
   }
-  const includePco = options.includePco !== false;
   const useAppUrl = options.useAppUrl === true;
   const normalizedDescription = calendarDescriptionWithoutTimelineLink(event.description || '');
   const notionLink = normalizedDescription.match(/(^|\n)Notion Link:\s*(https?:\/\/[^\s\r\n]+)/u);
@@ -563,7 +596,6 @@ function calendarMainEventWithLinks(event = {}, options = {}) {
   const linkLines = [
     eventHubUrl ? `Event Link: ${eventHubUrl}` : '',
     appUrl ? `App Link: ${appUrl}` : '',
-    includePco && cleaned.pcoUrl ? `PCO Plan: ${cleaned.pcoUrl}` : '',
   ].filter(Boolean);
   const updateLines = [
     timelineUpdated ? `Timeline Updated: ${timelineUpdated}` : '',
@@ -575,12 +607,12 @@ function calendarMainEventWithLinks(event = {}, options = {}) {
     linkLines.length ? `LINKS\n\n${linkLines.join('\n')}` : '',
     updateLines.join('\n'),
   ].filter(Boolean).join('\n\n');
+  const currentUrl = validHttpUrl(event.url);
   const decorated = {
     ...event,
     description,
-    ...(useAppUrl
-      ? { url: appUrl || '' }
-      : (eventHubUrl ? { url: eventHubUrl } : {})),
+    url: useAppUrl ? (appUrl || (isPlanningCenterUrl(currentUrl) ? eventHubUrl : ''))
+      : (eventHubUrl || (currentUrl && !isPlanningCenterUrl(currentUrl) ? currentUrl : '')),
   };
   delete decorated.appUrl;
   delete decorated.app_url;
