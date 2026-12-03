@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ical from 'ical-generator';
+import { toCalendarIcsEvent } from './calendar-ics-policy.js';
 import {
   calendarAppUrl,
   calendarContractUpdatedLabel,
@@ -15,6 +16,7 @@ import {
   calendarPersonnelTravelDescriptionUrl,
   calendarPersonnelTravelDescriptionLink,
   calendarRehearsalAppUrl,
+  calendarRehearsalEventHubUrl,
   calendarRehearsalTitle,
   calendarAdminRehearsalTitle,
   calendarTeamEventUrl,
@@ -201,6 +203,10 @@ test('rehearsal titles show the band without repeating the linked event', () => 
 });
 
 test('rehearsal links render after pay and personnel with readable spacing', () => {
+  const eventId = '70381806-7904-4687-adcd-bc9d65271cf5';
+  const rehearsalId = 'b91bd006-cce2-4d17-a026-7477c6a8138b';
+  const rehearsalLink = `https://music.downbeat.agency/events/${eventId}?section=rehearsals&rehearsalId=${rehearsalId}`;
+  const appLink = `https://app.downbeat.agency/events/${eventId}?section=rehearsals&rehearsalId=${rehearsalId}`;
   const event = calendarEventWithEventHubLink({
     type: 'rehearsal',
     description: [
@@ -208,8 +214,8 @@ test('rehearsal links render after pay and personnel with readable spacing', () 
       '',
       'LINKS',
       '',
-      'Rehearsal Link: https://music.downbeat.agency/events/event-1?section=rehearsals&rehearsalId=rehearsal-1',
-      'App Link: https://app.downbeat.agency/events/event-1?section=rehearsals&rehearsalId=rehearsal-1',
+      `Rehearsal Link: ${rehearsalLink}`,
+      `App Link: ${appLink}`,
       '',
       'Rehearsal Pay - $100',
       '',
@@ -217,8 +223,8 @@ test('rehearsal links render after pay and personnel with readable spacing', () 
       'Bass: Brandon',
       'Drums: Diego',
     ].join('\n'),
-    rehearsalLink: 'https://music.downbeat.agency/events/event-1?section=rehearsals&rehearsalId=rehearsal-1',
-    appUrl: 'https://app.downbeat.agency/events/event-1?section=rehearsals&rehearsalId=rehearsal-1',
+    rehearsalLink,
+    appUrl: appLink,
     url: 'https://services.planningcenteronline.com/plans/123',
   });
 
@@ -235,14 +241,35 @@ test('rehearsal links render after pay and personnel with readable spacing', () 
       '',
       'LINKS',
       '',
-      'Rehearsal Link: https://music.downbeat.agency/events/event-1?section=rehearsals&rehearsalId=rehearsal-1',
+      `Rehearsal Link: ${rehearsalLink}`,
       '',
-      'App Link: https://app.downbeat.agency/events/event-1?section=rehearsals&rehearsalId=rehearsal-1',
+      `App Link: ${appLink}`,
     ].join('\n')
   );
-  assert.equal(event.url, 'https://services.planningcenteronline.com/plans/123');
+  assert.equal(event.url, rehearsalLink);
   assert.equal(Object.hasOwn(event, 'rehearsalLink'), false);
   assert.equal(Object.hasOwn(event, 'appUrl'), false);
+});
+
+test('Admin rehearsal URLs and ICS use Event Hub and remove PCO copy', () => {
+  const eventId = '70381806-7904-4687-adcd-bc9d65271cf5';
+  const rehearsalId = 'b91bd006-cce2-4d17-a026-7477c6a8138b';
+  const url = `https://music.downbeat.agency/events/${eventId}?section=rehearsals&rehearsalId=${rehearsalId}`;
+  const decorated = calendarEventWithEventHubLink({
+    type: 'rehearsal', url: 'https://services.planningcenteronline.com/plans/123',
+    rehearsal_link: url,
+    description: `PCO Plan: https://services.planningcenteronline.com/plans/123\nRehearsal Link: ${url}`,
+  });
+  assert.equal(decorated.url, url);
+  assert.doesNotMatch(decorated.description, /PCO|planningcenter/i);
+  const calendar = ical({ name: 'Rehearsal test' });
+  calendar.createEvent({ ...toCalendarIcsEvent({
+    uid: 'rehearsal', start: new Date('2026-12-04T18:00:00Z'),
+    end: new Date('2026-12-04T19:00:00Z'), title: 'Rehearsal', ...decorated,
+  }) });
+  const ics = calendar.toString().replace(/\r\n[ \t]/gu, '');
+  assert.match(ics, new RegExp(`URL;VALUE=URI:${url.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`, 'u'));
+  assert.doesNotMatch(ics, /planningcenter/i);
 });
 
 test('office calendar entries prefer the authenticated Postgres schedule link', () => {
@@ -467,7 +494,7 @@ test('main-event descriptions repair escaped copy and remove empty or obsolete m
   );
   assert.match(
     event.description,
-    new RegExp(`LINKS\\n\\nEvent Link: https://music\\.downbeat\\.agency/events/${POSTGRES_EVENT_ID}\\nApp Link: ${EVENT_APP_URL}\\nPCO Plan: https://services\\.planningcenteronline\\.com/plans/84911226\\n\\nEvent Details Updated: April 7, 2026 5:57 PM$`, 'u')
+    new RegExp(`LINKS\\n\\nEvent Link: https://music\\.downbeat\\.agency/events/${POSTGRES_EVENT_ID}\\nApp Link: ${EVENT_APP_URL}\\n\\nEvent Details Updated: April 7, 2026 5:57 PM$`, 'u')
   );
   assert.equal(
     event.url,
@@ -566,10 +593,34 @@ test('personnel calendars publish App URLs while Admin retains Event Hub URLs', 
   );
   assert.match(
     source,
-    /url: rehearsal\.rehearsal_notion_url \|\| rehearsal\.rehearsal_pco \|\| rehearsal\.rehearsal_link \|\| ''/u
+    /url: rehearsal\.rehearsal_link \|\| ''/u
   );
   assert.doesNotMatch(source, /`Notion Link: \$\{event\.notion_url\}\\n\\n`/u);
   assert.doesNotMatch(source, /`\\nTimeline Link: \$\{timelineLink\}\\n`/u);
+});
+
+test('personal rehearsal falls back from a PCO URL to its Event Hub rehearsal link', () => {
+  const url = 'https://music.downbeat.agency/events/70381806-7904-4687-adcd-bc9d65271cf5?section=rehearsals&rehearsalId=b91bd006-cce2-4d17-a026-7477c6a8138b';
+  const decorated = calendarPersonnelEventWithAppLink({
+    type: 'rehearsal', url: 'https://planningcenter.com/plans/123', rehearsal_link: url,
+  });
+  assert.equal(decorated.url, url);
+  assert.equal(
+    calendarPersonnelEventWithAppLink({
+      type: 'rehearsal',
+      rehearsal_link: url,
+    }).url,
+    url
+  );
+  assert.equal(
+    calendarRehearsalEventHubUrl({
+      parent_occurrence_key: 'event:70381806-7904-4687-adcd-bc9d65271cf5',
+      occurrence_key: 'rehearsal:b91bd006-cce2-4d17-a026-7477c6a8138b',
+    }),
+    url
+  );
+  assert.equal(Object.hasOwn(decorated, 'eventId'), false);
+  assert.equal(Object.hasOwn(decorated, 'parent_occurrence_key'), false);
 });
 
 test('admin rehearsal title identifies the gig date and city without changing personal titles', () => {

@@ -5325,13 +5325,15 @@ function processAdminEvents(eventsArray) {
 
             allCalendarEvents.push({
               ...calendarOccurrence(rehearsal),
+              eventId: event.event_id || event.eventId,
+              parent_occurrence_key: event.occurrence_key || event.occurrenceKey,
               type: 'rehearsal',
               title: title,
               start: rehearsalTimes.start,
               end: rehearsalTimes.end,
               description: description,
               location: location,
-              url: rehearsal.rehearsal_notion_url || rehearsal.rehearsal_pco || rehearsal.rehearsal_link || '',
+              url: rehearsal.rehearsal_link || '',
               mainEvent: event.event_name || ''
             });
           }
