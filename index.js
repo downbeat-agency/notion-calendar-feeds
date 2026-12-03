@@ -69,6 +69,7 @@ import {
   configuredCalendarTimeMode,
   serializeCalendarWithTimePolicy,
   serializeGoogleCalendarWithTimePolicy,
+  toCalendarIcsEvent,
 } from './calendar-ics-policy.js';
 import {
   calendarFeedServiceRequestIsAuthorized,
@@ -3798,7 +3799,8 @@ function buildCalendarArtifacts(personName, allCalendarEvents, options = {}) {
   const {
     totalMainEvents = allCalendarEvents.filter(e => e.type === 'main_event').length,
     regenMode = REGEN_MODE_FULL,
-    dataSource = 'calendar_data_database'
+    dataSource = 'calendar_data_database',
+    sourceUpdatedAt
   } = options;
   const publishedCalendarEvents = allCalendarEvents.map(calendarPersonnelEventWithAppLink);
 
@@ -3814,6 +3816,7 @@ function buildCalendarArtifacts(personName, allCalendarEvents, options = {}) {
     const endDate = normalizeCalendarEventDate(event.end) || startDate;
     if (!startDate || !endDate) return;
     calendar.createEvent({
+      ...toCalendarIcsEvent(event, { sourceUpdatedAt }),
       id: event.uid || undefined,
       start: startDate,
       end: endDate,
@@ -4004,6 +4007,7 @@ async function composeSplitCacheForPerson(personId, options = {}) {
   const artifacts = buildCalendarArtifacts(personName, allCalendarEvents, {
     regenMode: REGEN_MODE_FULL,
     dataSource: 'split_cache_merge',
+    sourceUpdatedAt: eventsPayload.sourceUpdatedAt || nonEventsPayload.sourceUpdatedAt,
   });
   await Promise.all([
     setCalendarCache(`calendar:${personId}:ics`, artifacts.icsData),
@@ -4383,7 +4387,7 @@ async function regenerateCalendarForPersonFromNotion(personId, options = {}) {
       if (!hasAnySourceData) return { success: false, personId, reason: 'no_events' };
       const personName = calendarData.personName || 'Unknown';
       const allCalendarEvents = buildCalendarEventsFromCalendarData(calendarData);
-      const { icsData, googleIcsData, jsonResponse, jsonData } = buildCalendarArtifacts(personName, allCalendarEvents, { totalMainEvents: eventsArray.length, regenMode: selectedRegenMode, dataSource: 'calendar_data_database' });
+      const { icsData, googleIcsData, jsonResponse, jsonData } = buildCalendarArtifacts(personName, allCalendarEvents, { totalMainEvents: eventsArray.length, regenMode: selectedRegenMode, dataSource: 'calendar_data_database', sourceUpdatedAt: calendarData.sourceUpdatedAt });
       if (redis && cacheEnabled) {
         await setCalendarCache(`${cachePrefix}:ics`, icsData);
         await setCalendarCache(`${cachePrefix}:google_ics`, googleIcsData);
@@ -4398,7 +4402,7 @@ async function regenerateCalendarForPersonFromNotion(personId, options = {}) {
       const payload = eventsRaw ? JSON.parse(eventsRaw) : { personName: 'Unknown', events: [] };
       const allCalendarEvents = Array.isArray(payload.events) ? payload.events : [];
       const totalMainEvents = allCalendarEvents.filter(event => event.type === 'main_event').length;
-      const { icsData, googleIcsData, jsonResponse, jsonData } = buildCalendarArtifacts(payload.personName, allCalendarEvents, { totalMainEvents, regenMode: selectedRegenMode, dataSource: 'split_events_only' });
+      const { icsData, googleIcsData, jsonResponse, jsonData } = buildCalendarArtifacts(payload.personName, allCalendarEvents, { totalMainEvents, regenMode: selectedRegenMode, dataSource: 'split_events_only', sourceUpdatedAt: payload.sourceUpdatedAt });
       if (redis && cacheEnabled) {
         await setCalendarCache(`${cachePrefix}:ics`, icsData);
         await setCalendarCache(`${cachePrefix}:google_ics`, googleIcsData);
@@ -4453,7 +4457,8 @@ async function regenerateCalendarForPersonFromPostgres(personId, options = {}) {
     const artifacts = buildCalendarArtifacts(personName, allCalendarEvents, {
       totalMainEvents,
       regenMode: selectedRegenMode,
-      dataSource: 'postgres'
+      dataSource: 'postgres',
+      sourceUpdatedAt: payload.sourceUpdatedAt
     });
     const cacheKeys = {
       ics: buildCalendarCacheKey(personId, 'ics', selectedRegenMode),
@@ -4842,6 +4847,7 @@ function startBackgroundJob() {
               const endDate = event.end instanceof Date ? event.end : new Date(event.end);
               
               calendar.createEvent({
+              ...toCalendarIcsEvent(event, { sourceUpdatedAt: adminEvents?.sourceUpdatedAt }),
                 id: event.uid || undefined,
                 start: startDate,
                 end: endDate,
@@ -4895,7 +4901,7 @@ function startBackgroundJob() {
           if (travelEvents && travelEvents.length > 0) {
             const processedTravelEvents = processTravelEvents(travelEvents);
             const artifactsByKey = Object.fromEntries(
-              TRAVEL_FEED_KEYS.map((key) => [key, buildTravelFeedArtifacts(processedTravelEvents, key)])
+              TRAVEL_FEED_KEYS.map((key) => [key, buildTravelFeedArtifacts(processedTravelEvents, key, travelEvents?.sourceUpdatedAt)])
             );
             await Promise.all(
               TRAVEL_FEED_KEYS.map((key) => cacheTravelFeedArtifacts(artifactsByKey[key], travelEvents))
@@ -4928,6 +4934,7 @@ function startBackgroundJob() {
               const startDate = event.start instanceof Date ? event.start : new Date(event.start);
               const endDate = event.end instanceof Date ? event.end : new Date(event.end);
               calendar.createEvent({
+      ...toCalendarIcsEvent(event, { sourceUpdatedAt: blockoutEvents?.sourceUpdatedAt }),
                 id: event.uid || undefined,
                 start: startDate,
                 end: endDate,
@@ -7447,7 +7454,7 @@ function sendCalendarFeedError(res, format, statusCode, error, message) {
   return res.send(`${error}: ${message}`);
 }
 
-function buildSharedCalendarIcsData({ name, description, events, alarmsForEvent = () => [] }) {
+function buildSharedCalendarIcsData({ name, description, events, alarmsForEvent = () => [], sourceUpdatedAt }) {
   const calendar = ical({
     name,
     description,
@@ -7459,6 +7466,7 @@ function buildSharedCalendarIcsData({ name, description, events, alarmsForEvent 
     const endDate = event.end instanceof Date ? event.end : new Date(event.end);
 
     calendar.createEvent({
+      ...toCalendarIcsEvent(event, { sourceUpdatedAt }),
       id: event.uid || undefined,
       start: startDate,
       end: endDate,
@@ -7501,13 +7509,14 @@ async function getSharedCalendarIcsFromCachedJson({
     return null;
   }
 
+  const jsonMetadata = await readCalendarArtifactMetadata(jsonCacheKey);
   const icsData = buildSharedCalendarIcsData({
     name,
     description,
     events,
-    alarmsForEvent
+    alarmsForEvent,
+    sourceUpdatedAt: jsonMetadata?.sourceUpdatedAt,
   });
-  const jsonMetadata = await readCalendarArtifactMetadata(jsonCacheKey);
   const metadata = await cacheCalendarArtifact(icsCacheKey, icsData, {
     sourceRevision: jsonMetadata?.sourceRevision,
     sourceUpdatedAt: jsonMetadata?.sourceUpdatedAt,
@@ -9614,6 +9623,7 @@ async function handleAdminCalendar(req, res, forcedFormat) {
         const endDate = event.end instanceof Date ? event.end : new Date(event.end);
         
         calendar.createEvent({
+      ...toCalendarIcsEvent(event, { sourceUpdatedAt }),
           id: event.uid || undefined,
           start: startDate,
           end: endDate,
@@ -9702,6 +9712,7 @@ app.post('/admin/calendar/regen', requireCalendarFeedServiceKey, async (req, res
       const endDate = event.end instanceof Date ? event.end : new Date(event.end);
       
       calendar.createEvent({
+      ...toCalendarIcsEvent(event, { sourceUpdatedAt: adminEvents?.sourceUpdatedAt }),
         id: event.uid || undefined,
         start: startDate,
         end: endDate,
@@ -9784,7 +9795,7 @@ app.post('/admin/calendar/regen', requireCalendarFeedServiceKey, async (req, res
 // TRAVEL CALENDAR ENDPOINTS
 // ============================================
 
-function serializeTravelFeedCalendar(events, feed) {
+function serializeTravelFeedCalendar(events, feed, sourceUpdatedAt) {
   const calendar = ical({
     name: feed.calendarName,
     description: feed.calendarDescription,
@@ -9796,6 +9807,7 @@ function serializeTravelFeedCalendar(events, feed) {
     const endDate = event.end instanceof Date ? event.end : new Date(event.end);
 
     calendar.createEvent({
+      ...toCalendarIcsEvent(event, { sourceUpdatedAt }),
       id: event.uid || undefined,
       start: startDate,
       end: endDate,
@@ -9812,7 +9824,7 @@ function serializeTravelFeedCalendar(events, feed) {
   return serializeCalendar(calendar);
 }
 
-function buildTravelFeedArtifacts(processedEvents, feedKey) {
+function buildTravelFeedArtifacts(processedEvents, feedKey, sourceUpdatedAt) {
   const feed = travelFeedDefinition(feedKey);
   if (!feed) {
     throw new Error(`Unknown Travel feed: ${feedKey}`);
@@ -9827,7 +9839,7 @@ function buildTravelFeedArtifacts(processedEvents, feedKey) {
       total_events: events.length,
       events,
     }, null, 2),
-    icsData: serializeTravelFeedCalendar(events, feed),
+    icsData: serializeTravelFeedCalendar(events, feed, sourceUpdatedAt),
   };
 }
 
@@ -10061,7 +10073,7 @@ async function handleTravelCalendar(req, res, forcedFormat, feedKey = 'all') {
         kind: feed.cacheKind,
       });
     } else {
-      const icsData = serializeTravelFeedCalendar(allCalendarEvents, feed);
+      const icsData = serializeTravelFeedCalendar(allCalendarEvents, feed, sourceUpdatedAt);
       
       // Cache the ICS
       if (redis && cacheEnabled) {
@@ -10131,7 +10143,7 @@ async function handleTravelCalendarRegen(req, res, feedKey = 'all') {
     const processedTravelEvents = processTravelEvents(travelEvents);
     const feedKeys = feedKey === 'all' ? TRAVEL_FEED_KEYS : [feedKey];
     const artifactsByKey = Object.fromEntries(
-      feedKeys.map((key) => [key, buildTravelFeedArtifacts(processedTravelEvents, key)])
+      feedKeys.map((key) => [key, buildTravelFeedArtifacts(processedTravelEvents, key, travelEvents?.sourceUpdatedAt)])
     );
 
     let cacheReplaced = false;
@@ -10408,6 +10420,7 @@ async function handleBlockoutCalendar(req, res, forcedFormat) {
         const endDate = event.end instanceof Date ? event.end : new Date(event.end);
         
         calendar.createEvent({
+      ...toCalendarIcsEvent(event, { sourceUpdatedAt }),
           id: event.uid || undefined,
           start: startDate,
           end: endDate,
@@ -10496,6 +10509,7 @@ app.post('/blockout/calendar/regen', requireCalendarFeedServiceKey, async (req, 
       const endDate = event.end instanceof Date ? event.end : new Date(event.end);
       
       calendar.createEvent({
+      ...toCalendarIcsEvent(event, { sourceUpdatedAt: blockoutEvents?.sourceUpdatedAt }),
         id: event.uid || undefined,
         start: startDate,
         end: endDate,

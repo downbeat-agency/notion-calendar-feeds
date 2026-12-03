@@ -20,6 +20,48 @@ const GOOGLE_VTIMEZONE_BLOCK = [
   'END:VTIMEZONE',
 ].join('\r\n');
 
+function validDate(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const date = value instanceof Date ? new Date(value.getTime()) : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+export function calendarEventLastModified(event, sourceUpdatedAt) {
+  const candidates = [
+    event?.timelineUpdatedAt,
+    event?.eventDetailsUpdatedAt,
+    event?.contractUpdatedAt,
+    event?.updatedAt,
+    event?.lastModified,
+    event?.sourceUpdatedAt,
+    sourceUpdatedAt,
+  ].map(validDate).filter(Boolean);
+  if (!candidates.length) return null;
+  return new Date(Math.max(...candidates.map(date => date.getTime())));
+}
+
+export function toCalendarIcsEvent(event, { sourceUpdatedAt, alarms = [] } = {}) {
+  const options = {
+    id: event.uid || event.id || undefined,
+    start: event.start,
+    end: event.end,
+    summary: event.title ?? event.summary,
+    description: event.description,
+    location: event.location,
+    url: event.url || '',
+    floating: true,
+    allDay: event.allDay === true,
+    alarms,
+  };
+  const lastModified = calendarEventLastModified(event, sourceUpdatedAt);
+  if (lastModified) {
+    options.lastModified = lastModified;
+    options.stamp = lastModified;
+    options.sequence = Math.max(0, Math.floor(lastModified.getTime() / 1000));
+  }
+  return options;
+}
+
 export function configuredCalendarTimeMode(env = process.env) {
   const value = String(env.CALENDAR_TIME_MODE || 'floating').trim().toLowerCase();
   if (!['floating', 'legacy-la'].includes(value)) {

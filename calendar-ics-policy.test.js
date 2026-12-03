@@ -1,12 +1,65 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ical from 'ical-generator';
+import { buildCalendarArtifactMetadata, calendarRequestIsNotModified } from './calendar-cache-policy.js';
 
 import {
   configuredCalendarTimeMode,
   serializeCalendarWithTimePolicy,
   serializeGoogleCalendarWithTimePolicy,
+  toCalendarIcsEvent,
 } from './calendar-ics-policy.js';
+
+function revisionCalendar(sourceUpdatedAt, event = {}) {
+  const calendar = ical({ name: 'Revision test', ttl: 300 });
+  calendar.createEvent({
+    ...toCalendarIcsEvent({
+      uid: 'stable-event', start: new Date('2026-08-05T15:00:00Z'),
+      end: new Date('2026-08-05T16:00:00Z'), title: 'Show',
+      ...event,
+    }, { sourceUpdatedAt }),
+  });
+  return serializeCalendarWithTimePolicy(calendar, { mode: 'floating' });
+}
+
+test('source and event revisions provide stable, increasing VEVENT stamps', () => {
+  const first = revisionCalendar('2026-08-01T00:00:00Z');
+  assert.equal(revisionCalendar('2026-08-01T00:00:00Z'), first);
+  assert.match(first, /UID:stable-event/u);
+  assert.match(first, /LAST-MODIFIED:20260801T000000Z/u);
+  assert.match(first, /DTSTAMP:20260801T000000Z/u);
+  assert.match(first, /SEQUENCE:1785542400/u);
+  const changedSource = revisionCalendar('2026-08-02T00:00:00Z');
+  assert.match(changedSource, /LAST-MODIFIED:20260802T000000Z/u);
+  assert.match(changedSource, /SEQUENCE:1785628800/u);
+  assert.match(changedSource, /UID:stable-event/u);
+  const changedDetails = revisionCalendar(null, {
+    eventDetailsUpdatedAt: '2026-08-03T00:00:00Z',
+  });
+  assert.match(changedDetails, /LAST-MODIFIED:20260803T000000Z/u);
+  assert.match(changedDetails, /SEQUENCE:1785715200/u);
+  const changedTimeline = revisionCalendar(null, {
+    timelineUpdatedAt: '2026-08-04T00:00:00Z',
+  });
+  assert.match(changedTimeline, /LAST-MODIFIED:20260804T000000Z/u);
+  assert.match(changedTimeline, /SEQUENCE:1785801600/u);
+});
+
+test('stable ICS produces a stable ETag and matches If-None-Match', () => {
+  const first = revisionCalendar('2026-08-01T00:00:00Z');
+  const second = revisionCalendar('2026-08-01T00:00:00Z');
+  const metadataA = buildCalendarArtifactMetadata({ content: first, rendererVersion: 'test' });
+  const metadataB = buildCalendarArtifactMetadata({ content: second, rendererVersion: 'test' });
+  assert.equal(metadataA.etag, metadataB.etag);
+  assert.equal(calendarRequestIsNotModified({ 'if-none-match': metadataA.etag }, metadataB), true);
+});
+
+test('production calendar builders route createEvent through the revision helper', async () => {
+  const source = await readFile(new URL('./index.js', import.meta.url), 'utf8');
+  assert.equal((source.match(/\.createEvent\(\{/gu) || []).length, 9);
+  assert.equal((source.match(/\.\.\.toCalendarIcsEvent\(event,/gu) || []).length, 9);
+});
 
 function floatingCalendar() {
   const calendar = ical({ name: 'Floating test' });
